@@ -191,11 +191,31 @@ class DataLoader:
         df = df.dropna(subset=["Close"])
         df.sort_index(inplace=True)
 
-        # Save to cache
+        # Save to cache and prune older CSV files for this ticker so only 1 latest file remains
         df.to_csv(cache_path)
+        self._prune_old_ticker_caches(ticker, keep_path=cache_path)
 
         print(f"[DataLoader] Downloaded {len(df)} trading days for {ticker} (latest {df.index.max().strftime('%Y-%m-%d')}).")
         return df
+
+    def _prune_old_ticker_caches(self, ticker: str, keep_path: str) -> int:
+        """Removes older cached CSV files for `ticker`, keeping only `keep_path`."""
+        safe_ticker = ticker.replace("^", "INDEX_").upper()
+        prefix = f"{safe_ticker}_"
+        keep_name = os.path.basename(keep_path)
+        removed = 0
+        try:
+            for fname in os.listdir(self.cache_dir):
+                if fname.startswith(prefix) and fname.endswith(".csv") and fname != keep_name:
+                    fpath = os.path.join(self.cache_dir, fname)
+                    try:
+                        os.remove(fpath)
+                        removed += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return removed
 
     def load_multi_data(
         self,

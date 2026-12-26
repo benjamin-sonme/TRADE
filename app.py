@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-Streamlit Web UI for U.S. Equity Trading Strategy Backtesting System (v2.3)
-美股量化交易与资产配置回测系统 - 交互式可视化控制台 + 下一交易日信号预览 (Next-Day Signal Preview)
+Streamlit Web UI for U.S. Equity Trading Strategy Backtesting System (v2.4)
+美股量化交易、财报分析与下一交易日信号预览控制台
 """
 
 import os
-from typing import Dict, Any, List, Tuple
+from typing import Dict, Any, List, Optional, Tuple
 import pandas as pd
 import streamlit as st
 
 st.set_page_config(
-    page_title="美股量化交易策略回测与信号预览系统 v2.3",
+    page_title="美股量化交易、财报分析与信号预览系统 v2.4",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -23,6 +23,12 @@ import backtester.portfolio_visualizer as _pvis_mod
 import backtester.risk_analyzer as _ra_mod
 import backtester.trade_diagnosis as _td_mod
 import backtester.chart_ui as _cu_mod
+import backtester.fundamentals.models as _fin_models_mod
+import backtester.fundamentals.fetcher as _fin_fetcher_mod
+import backtester.fundamentals.analyzer as _fin_analyzer_mod
+import backtester.fundamentals as _fin_pkg_mod
+import backtester.fundamentals_ui as _fin_ui_mod
+import backtester.strategies.quality_value_factor as _s08_mod
 import backtester.forward_signal.models as _fs_models_mod
 import backtester.forward_signal.scenario_engine as _fs_scen_mod
 import backtester.forward_signal.threshold_solver as _fs_thresh_mod
@@ -37,6 +43,12 @@ importlib.reload(_pvis_mod)
 importlib.reload(_ra_mod)
 importlib.reload(_td_mod)
 importlib.reload(_cu_mod)
+importlib.reload(_fin_models_mod)
+importlib.reload(_fin_fetcher_mod)
+importlib.reload(_fin_analyzer_mod)
+importlib.reload(_fin_pkg_mod)
+importlib.reload(_fin_ui_mod)
+importlib.reload(_s08_mod)
 importlib.reload(_fs_models_mod)
 importlib.reload(_fs_scen_mod)
 importlib.reload(_fs_thresh_mod)
@@ -67,6 +79,8 @@ from backtester.forward_signal_ui import (
     render_compact_signal_banner,
     render_next_day_signal_dashboard,
 )
+from backtester.fundamentals import load_and_analyze_company
+from backtester.fundamentals_ui import render_company_financials_dashboard
 from backtester.strategies.quality_value_factor import DEFAULT_FACTOR_UNIVERSE
 
 
@@ -266,20 +280,47 @@ def execute_backtest(
         return result, risk_profile, png_bytes, True
 
 
+@st.cache_data(ttl=3600, max_entries=10, show_spinner=False)
+def load_company_financials_cached(
+    ticker: str,
+    latest_price: Optional[float] = None,
+    fin_cache_bust: int = 0,
+):
+    """Loads compact SEC EDGAR / yfinance financials with strict memory cap (max 10 companies in RAM)."""
+    clean_t = _normalize_ticker(ticker)
+    return load_and_analyze_company(
+        ticker=clean_t,
+        latest_price=latest_price,
+        force_refresh=(fin_cache_bust > 0),
+    )
+
+
 VIEW_BACKTEST = "📊 历史回测分析 (Historical Backtest)"
 VIEW_FORWARD = "🔮 下一交易日信号预览 (Next-Day Signal)"
+VIEW_FUNDAMENTALS = "📑 公司财报分析 (Financials)"
 
 # Initialize session state
 if "last_run" not in st.session_state:
     st.session_state["last_run"] = None
 if "cache_bust" not in st.session_state:
     st.session_state["cache_bust"] = 0
+if "fin_cache_bust" not in st.session_state:
+    st.session_state["fin_cache_bust"] = 0
 if "main_view_mode" not in st.session_state:
     st.session_state["main_view_mode"] = VIEW_BACKTEST
 
 
 def _switch_to_forward_preview():
     st.session_state["main_view_mode"] = VIEW_FORWARD
+
+
+def _switch_to_financials():
+    st.session_state["main_view_mode"] = VIEW_FUNDAMENTALS
+
+
+def _force_refresh_financials():
+    st.session_state["fin_cache_bust"] += 1
+    load_company_financials_cached.clear()
 
 
 def _reset_to_home():
@@ -393,6 +434,12 @@ with st.sidebar:
         width="stretch",
         key="sidebar_forward_btn",
     )
+    st.button(
+        "📑 公司财报分析",
+        on_click=_switch_to_financials,
+        width="stretch",
+        key="sidebar_financials_btn",
+    )
     home_sidebar_slot = st.empty()
 
 
@@ -401,8 +448,8 @@ with st.sidebar:
 # ==========================================
 col_title, col_home_top = st.columns([4.2, 1], vertical_alignment="center")
 with col_title:
-    st.title("📈 美股量化交易策略回测与信号预览系统")
-    st.caption("严格真实行情 · 无前视偏差 · 历史回测 + 下一交易日信号预览 (Next-Day Signal Preview) · 投资风险评级 (R1~R4) · v2.3")
+    st.title("📈 美股量化回测、财报分析与信号预览系统")
+    st.caption("真实行情 + SEC EDGAR 官方 XBRL 财报 · 无前视偏差 · 下一交易日信号预览 · 投资风险评级 (R1~R4) · v2.4")
 with col_home_top:
     home_top_slot = st.empty()
 
@@ -436,6 +483,7 @@ with st.container(border=True):
                 st.cache_data.clear()
                 st.rerun()
 
+    latest_px: Optional[float] = None
     try:
         hero_ohlcv = load_period_ohlcv(
             hero_ticker,
@@ -496,15 +544,15 @@ if run_btn:
 
 last_run = st.session_state["last_run"]
 
-# Top-level module switcher: Historical Backtest vs Next-Day Signal Preview
+# Top-level module switcher: Historical Backtest vs Next-Day Signal Preview vs Financials
 active_view = st.segmented_control(
     "工作区模式切换",
-    options=[VIEW_BACKTEST, VIEW_FORWARD],
+    options=[VIEW_BACKTEST, VIEW_FORWARD, VIEW_FUNDAMENTALS],
     key="main_view_mode",
     label_visibility="collapsed",
 ) or VIEW_BACKTEST
 
-if last_run is not None or active_view == VIEW_FORWARD:
+if last_run is not None or active_view in {VIEW_FORWARD, VIEW_FUNDAMENTALS}:
     home_sidebar_slot.button(
         "🏠 返回首页",
         on_click=_reset_to_home,
@@ -518,7 +566,33 @@ if last_run is not None or active_view == VIEW_FORWARD:
         key="home_top_btn",
     )
 
-if active_view == VIEW_FORWARD:
+if active_view == VIEW_FUNDAMENTALS:
+    fin_ticker = _normalize_ticker(hero_ticker)
+    with st.spinner(f"⏳ 正在从 SEC EDGAR / 本地单文件缓存加载 {fin_ticker} 的结构化财报数据..."):
+        try:
+            fin_report = load_company_financials_cached(
+                ticker=fin_ticker,
+                latest_price=latest_px,
+                fin_cache_bust=st.session_state["fin_cache_bust"],
+            )
+            render_company_financials_dashboard(
+                report=fin_report,
+                on_force_refresh=_force_refresh_financials,
+            )
+        except Exception as e:
+            st.error(f"❌ 无法加载 {fin_ticker} 的财报数据：{e}")
+
+    st.markdown("<br>", unsafe_allow_html=True)
+    col_fin1, col_fin2, col_fin3 = st.columns([1.5, 1.2, 1.5])
+    with col_fin2:
+        st.button(
+            "🏠 返回首页（回到初始界面）",
+            on_click=_reset_to_home,
+            width="stretch",
+            key="home_financials_bottom_btn",
+        )
+
+elif active_view == VIEW_FORWARD:
     with st.spinner("⏳ 正在调用策略引擎计算下一交易日条件触发阈值与风控校验..."):
         try:
             clean_target = _normalize_ticker(target_ticker)

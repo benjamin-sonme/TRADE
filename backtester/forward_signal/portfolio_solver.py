@@ -462,39 +462,59 @@ def _solve_s08(
     latest_w = weights_df.iloc[-1].to_dict() if not weights_df.empty else {}
     selected = [a for a, w in latest_w.items() if w > 0]
 
-    # Build transparent fundamental factor table (explicitly showing data coverage & snapshot limitations)
+    # Build transparent fundamental factor table directly from S08 Point-in-Time snapshot
     factor_rows = []
     uncovered = []
-    for asset in prices_df.columns:
-        fund = DEFAULT_FUNDAMENTALS_DATABASE.get(asset)
-        px_ser = prices_df[asset].dropna()
-        px_now = float(px_ser.iloc[-1]) if not px_ser.empty else np.nan
-        if not fund:
+    pit_count = 0
+    static_count = 0
+    source_labels = {
+        "SEC_EDGAR": "SEC EDGAR (PIT)",
+        "SEC_EDGAR+YFINANCE": "SEC EDGAR (PIT)",
+        "YFINANCE": "yfinance",
+        "STATIC_FALLBACK": "离线静态兜底",
+        "UNCOVERED": "未覆盖",
+    }
+
+    for row in strategy.last_factor_snapshot:
+        asset = row["asset"]
+        px_now = row["price"]
+        src = row["source"]
+        if src == "UNCOVERED":
             uncovered.append(asset)
             factor_rows.append(
                 {
                     "标的": asset,
                     "最新价": f"${px_now:,.2f}" if pd.notna(px_now) else "N/A",
                     "ROIC": "缺财报数据",
+                    "自由现金流": "缺财报数据",
                     "净负债/EBITDA": "缺财报数据",
-                    "估算 FCF Yield": "未覆盖",
+                    "FCF Yield": "未覆盖",
                     "质量筛选": "⚠️ 未收录",
+                    "数据来源 / 披露日": "无可用财报",
                     "当前目标权重": "0%",
                 }
             )
             continue
-        p0 = float(prices_df[asset].iloc[0]) if pd.notna(prices_df[asset].iloc[0]) and prices_df[asset].iloc[0] > 0 else px_now
-        price_norm = (px_now / p0) if (pd.notna(px_now) and p0 > 0) else 1.0
-        dyn_yield = fund["base_fcf_yield"] / price_norm if price_norm > 0 else fund["base_fcf_yield"]
-        pass_q = (fund["roic"] >= strategy.min_roic) and (fund["fcf"] > 0) and (fund["net_debt_ebitda"] <= strategy.max_net_debt_ebitda)
+
+        if src in {"SEC_EDGAR", "SEC_EDGAR+YFINANCE", "YFINANCE"}:
+            pit_count += 1
+        else:
+            static_count += 1
+
+        fcf_val = row["fcf"]
+        fcf_str = f"${fcf_val/1e9:.2f}B" if (fcf_val is not None and abs(fcf_val) >= 1e9) else (
+            f"${fcf_val/1e6:.1f}M" if fcf_val is not None else "N/A"
+        )
         factor_rows.append(
             {
                 "标的": asset,
                 "最新价": f"${px_now:,.2f}" if pd.notna(px_now) else "N/A",
-                "ROIC": f"{fund['roic']*100:.1f}%",
-                "净负债/EBITDA": f"{fund['net_debt_ebitda']:.2f}x",
-                "估算 FCF Yield": f"{dyn_yield*100:.2f}%",
-                "质量筛选": "✅ 通过" if pass_q else "❌ 未通过",
+                "ROIC": f"{row['roic']*100:.1f}%" if row["roic"] is not None else "N/A",
+                "自由现金流": fcf_str,
+                "净负债/EBITDA": f"{row['net_debt_ebitda']:.2f}x" if row["net_debt_ebitda"] is not None else "N/A",
+                "FCF Yield": f"{row['fcf_yield']*100:.2f}%" if row["fcf_yield"] is not None else "N/A",
+                "质量筛选": "✅ 通过" if row["passes_quality"] else "❌ 未通过",
+                "数据来源 / 披露日": f"{source_labels.get(src, src)} ({row['filed_date']})",
                 "当前目标权重": f"{latest_w.get(asset, 0.0)*100:.0f}%",
             }
         )
@@ -532,11 +552,11 @@ def _solve_s08(
         {"指标": "模型计算类别", "当前值": "基本面主导（非纯价格）", "说明": "拒绝编造虚假股价触发价"},
         {"指标": "当前精选组合", "当前值": ", ".join(selected) or "空仓", "说明": f"Top {strategy.top_n} 各配 {int(strategy.target_weight_per_stock*100)}%，留 {int(strategy.cash_buffer*100)}% 现金"},
         {"指标": "距下次季频调仓", "当前值": f"约 {days_to_next} 个交易日", "说明": f"预计 {next_rebal_str}（每 {q_days} 交易日）"},
-        {"指标": "财报快照覆盖", "当前值": f"{len(prices_df.columns) - len(uncovered)} / {len(prices_df.columns)} 只", "说明": f"未覆盖标的（如 {', '.join(uncovered[:4])}）将被跳过" if uncovered else "全部覆盖"},
+        {"指标": "真实财报覆盖", "当前值": f"实时 PIT {pit_count} 只 / 静态兜底 {static_count} 只", "说明": f"未覆盖 {len(uncovered)} 只" if uncovered else "全池已覆盖"},
     ]
     why_expl = [
         "S08 属于**第三类（不能仅靠股价计算）**策略：买卖决策取决于公司 ROIC、自由现金流、杠杆率与全池估值排名。",
-        "特别提示（严谨性边界）：当前回测引擎使用内置基础快照字典 `DEFAULT_FUNDAMENTALS_DATABASE` 配合股价变动近似估算 FCF Yield，实盘决策前必须核对最新 SEC 10-Q/10-K 财报披露。",
+        f"数据源升级（v2.4）：现已接入 **SEC EDGAR 官方 XBRL Point-in-Time 财报**（严格按披露日 `filed_date ≤ 调仓日` 过滤，消除历史前视偏差），静态字典仅作断网兜底。",
         f"系统不会对 S08 编造“明天涨到 $X 卖出 / 跌到 $Y 买入”的伪精确数字，而是提供完整的因子横截面明细与季频调仓日程（预计下一期：{next_rebal_str}）。",
     ]
 
